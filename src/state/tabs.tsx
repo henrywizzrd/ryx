@@ -1,7 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { File, Paths } from 'expo-file-system';
+import { AppState } from 'react-native';
 
 import type { WebViewHandle } from '@/components/browser-tab';
+
+import { log } from '@/lib/logger';
+import { playerStore } from '@/lib/player-store';
 
 import { EMPTY_COUNTS, type Counts } from './stats';
 
@@ -45,6 +49,27 @@ const newId = () => `tab-${Date.now().toString(36)}-${seq++}`;
 
 /** Thẻ chưa nạp trang: chờ hiệu ứng chuyển thẻ (thu nhỏ/phóng to, nảy dock) chạy xong rồi mới dựng WebView */
 const LOAD_AFTER_SWITCH_MS = 520;
+
+/**
+ * At most this many tabs keep a live WebView (the open tab + the most recently used ones). Every other tab is put
+ * to sleep: its WebView is removed (frees RAM, stops its scripts/videos) and the page reloads when the tab is opened
+ * again. Before this, every tab ever opened stayed alive — with ~100 tabs the logs showed iOS killing several WebKit
+ * processes at once, the app being killed, and the UI freezing for seconds even with no tab being opened.
+ */
+const MAX_LIVE_TABS = 5;
+/** When iOS warns the app is low on memory, keep only the open tab + this many recent ones */
+const LIVE_ON_MEMORY_WARNING = 1;
+
+/** Put tabs beyond the newest `keep` live ones to sleep. Never the open tab or the tab playing in the Ryx player. */
+function sleepExtra(list: Tab[], activeId: string, keep: number): Tab[] {
+  const playing = playerStore.get().tabId;
+  const live = list
+    .filter((t) => t.sourceUrl && t.id !== activeId && t.id !== playing)
+    .sort((a, b) => b.lastUsed - a.lastUsed);
+  const extra = new Set(live.slice(keep).map((t) => t.id));
+  if (!extra.size) return list;
+  return list.map((t) => (extra.has(t.id) ? { ...t, sourceUrl: null, loading: false, progress: 0 } : t));
+}
 
 export function makeTab(url: string | null = null, folderId: string | null = null): Tab {
   return {
@@ -252,6 +277,18 @@ export function TabsProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     tabsRef.current = tabs;
   }, [tabs]);
+  const activeIdRef = useRef(activeId);
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+  useEffect(() => {
+    const sub = AppState.addEventListener('memoryWarning', () => {
+      const before = tabsRef.current.filter((t) => t.sourceUrl).length;
+      setTabs((list) => sleepExtra(list, activeIdRef.current, LIVE_ON_MEMORY_WARNING));
+      log.warn('tabs', `iOS báo sắp hết RAM: cho ${Math.max(0, before - 1 - LIVE_ON_MEMORY_WARNING)} thẻ nền ngủ`);
+    });
+    return () => sub.remove();
+  }, []);
   const foldersRef = useRef(folders);
   const folderModeRef = useRef(folderMode);
   useEffect(() => {
@@ -278,9 +315,14 @@ export function TabsProvider({ children }: { children: React.ReactNode }) {
       if (pendingLoad.current) clearTimeout(pendingLoad.current);
       pendingLoad.current = setTimeout(() => {
         pendingLoad.current = null;
+        // Waking this tab = one more live WebView → put the least recently used extra tab to sleep
         setTabs((list) =>
-          list.map((x) =>
-            x.id === id && !x.sourceUrl && !x.home && x.url ? { ...x, sourceUrl: x.url, loading: true } : x,
+          sleepExtra(
+            list.map((x) =>
+              x.id === id && !x.sourceUrl && !x.home && x.url ? { ...x, sourceUrl: x.url, loading: true } : x,
+            ),
+            id,
+            MAX_LIVE_TABS - 1,
           ),
         );
       }, LOAD_AFTER_SWITCH_MS);
@@ -319,7 +361,8 @@ export function TabsProvider({ children }: { children: React.ReactNode }) {
           tab.loading = false;
         }
       }
-      setTabs((list) => [...list, tab]);
+      // A tab opened in front gets a live WebView → keep the live count bounded
+      setTabs((list) => (opts?.background ? [...list, tab] : sleepExtra([...list, tab], tab.id, MAX_LIVE_TABS - 1)));
       if (!opts?.background) setActiveId(tab.id);
       return tab.id;
     },

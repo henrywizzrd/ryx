@@ -7,6 +7,12 @@ import { backgroundDownloads } from '@/lib/background';
 import { downloadHls, HlsError } from '@/lib/hls';
 import { log } from '@/lib/logger';
 
+/** Log only the file type, never the name: a download's name is usually the page / video title (private) */
+function fileKind(name: string): string {
+  const ext = /\.([a-z0-9]{1,5})$/i.exec(name)?.[1];
+  return ext ? `.${ext.toLowerCase()}` : '(không rõ loại)';
+}
+
 /**
  * Quản lý tải về: file lưu trong Documents/Downloads của app (hiện trong app Tệp → Ryx từ bản 1.0.3).
  * Tải dở khi app bị tắt thì không tải tiếp được (đánh dấu lỗi, bấm để tải lại).
@@ -219,7 +225,7 @@ export function DownloadsProvider({ children }: { children: React.ReactNode }) {
       } else if (e.type === 'error') {
         nativeMeta.current.delete(e.id);
         patch(e.id, { status: 'error', error: e.message ?? 'không rõ' });
-        log.error('download', `Tải ${meta.item.name} thất bại`, `${meta.item.url}\n${e.message ?? ''}`);
+        log.error('download', `Tải tệp ${fileKind(meta.item.name)} thất bại`, `${meta.item.url}\n${e.message ?? ''}`);
       }
     });
     return () => sub.remove();
@@ -258,7 +264,7 @@ export function DownloadsProvider({ children }: { children: React.ReactNode }) {
             if (hlsCancel.current.delete(item.id)) return;
             const msg = e instanceof HlsError ? e.message : String(e instanceof Error ? e.message : e);
             patch(item.id, { status: 'error', error: msg.slice(0, 200) });
-            log.error('download', `Tải video HLS ${item.name} thất bại`, `${item.url}\n${String(e)}`);
+            log.error('download', `Tải video HLS ${fileKind(item.name)} thất bại`, `${item.url}\n${String(e)}`);
           });
         return;
       }
@@ -319,7 +325,7 @@ export function DownloadsProvider({ children }: { children: React.ReactNode }) {
           if (!tasks.current.has(item.id)) return; // đã huỷ vì treo
           tasks.current.delete(item.id);
           patch(item.id, { status: 'error', error: String(e instanceof Error ? e.message : e).slice(0, 200) });
-          log.error('download', `Tải ${item.name} thất bại`, `${item.url}\n${String(e)}`);
+          log.error('download', `Tải tệp ${fileKind(item.name)} thất bại`, `${item.url}\n${String(e)}`);
         });
     },
     [patch],

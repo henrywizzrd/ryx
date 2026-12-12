@@ -485,13 +485,16 @@ function BrowserTabImpl({
   }, []);
 
   const onProcessTerminated = useCallback(() => {
-    log.crash(
-      'web',
-      'iOS đã tắt tiến trình WebKit của thẻ (thường do trang tốn quá nhiều RAM). Đã tự tải lại.',
-      urlRef.current,
-    );
-    ref.current?.reload();
-  }, []);
+    // Only the tab on screen reloads now. Background tabs go to sleep and reload when opened: reloading every killed
+    // tab at once (the logs showed 3–6 in the same millisecond) just recreated the memory pressure that killed them.
+    if (visibleRef.current) {
+      log.crash('web', 'iOS đã tắt tiến trình WebKit của thẻ đang mở (thường do hết RAM). Đã tự tải lại.', urlRef.current);
+      ref.current?.reload();
+    } else {
+      log.warn('web', 'iOS đã tắt tiến trình WebKit của một thẻ nền: cho thẻ ngủ, mở tới sẽ tải lại', urlRef.current);
+      patchTab(tab.id, { sourceUrl: null, loading: false, progress: 0 });
+    }
+  }, [patchTab, tab.id]);
 
   const onMessage = useCallback(
     (e: WebViewMessageEvent) => {

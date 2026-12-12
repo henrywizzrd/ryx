@@ -1,6 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppState, type AppStateStatus } from 'react-native';
 
+import { TLDS } from './tlds';
+
 /**
  * Nhật ký trong app: lỗi JS, lỗi WebView, cảnh báo hiệu năng, dấu hiệu crash.
  * - Giữ tối đa MAX_ENTRIES dòng trong bộ nhớ, lưu PERSISTED dòng gần nhất vào AsyncStorage
@@ -54,18 +56,27 @@ function siteCode(host: string): string {
 
 // Link có lược đồ (https://…, blob:…, data:…, file:…)
 const URL_RE = /\b(?:https?|wss?|ftp|blob|file|data|about|intent|itms[\w-]*):(?:\/\/)?([^\s"'`<>()[\]{}]*)/gi;
-// Tên miền trần (vd "ads.abc.com") — chỉ các đuôi tên miền phổ biến để không xoá nhầm tên hàm trong stack
-const HOST_RE =
-  /\b((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|info|io|co|tv|me|vn|xyz|top|site|online|club|live|app|dev|cc|to|ru|jp|kr|cn|uk|us|de|fr|br|biz|pro|vip|fun|link|win|bet|casino|asia|world|today|space|website|stream|video|watch|porn|xxx|sex|ws|su|ph|th|id|my|sg|hk|tw|la|kh|in|eu|ai|gg|so|ly|pw|lol|wtf|cam|tube|movie|shop|store|best|cloud|host|icu|cfd|sbs|bond|click|buzz|rest))\b/gi;
+// Bare domain ("ads.abc.com"): any hostname whose last label is a real TLD (full Public Suffix List).
+// An allow-list of common TLDs let ".be", ".sale", ".skin", ".moe"… through, so check against every TLD.
+const HOST_RE = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,24})\b/gi;
 const IP_RE = /\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g;
 
-const JS_OBJ = /^(?:window|document|self|globalThis|this|location|navigator|history)\./i;
+// Code in error messages / stack traces that only looks like a domain ("window.top", "e.name")
+const JS_OBJ =
+  /^(?:window|document|self|globalThis|this|location|navigator|history|e|err|error|el|obj|data|res|req|json|object|math|array|promise|module|exports|react|console)\./i;
 
 function hostOf(rest: string): string {
   // blob:https://… → lấy tên miền bên trong
   const inner = rest.replace(/^[a-z][\w+.-]*:\/\//i, '');
   const h = inner.split(/[/?#]/)[0].split('@').pop() ?? '';
   return h.split(':')[0];
+}
+
+/** Old download logs carried the file name (= page / video title): keep only the file type */
+function scrubOld(msg: string): string {
+  return msg.replace(/^(Tải (?:video HLS )?)(.+?)(\.[a-z0-9]{1,5})?( thất bại)$/i, (_m, a: string, _n, ext?: string, b?: string) =>
+    `${a}${ext ? `tệp ${ext}` : 'tệp'}${b ?? ''}`,
+  );
 }
 
 /** Bỏ mọi link / tên miền / IP khỏi một chuỗi log. */
@@ -75,7 +86,7 @@ export function redact(text: string): string {
       const host = hostOf(rest);
       return host ? `[link ${siteCode(host)}]` : '[link]';
     })
-    .replace(HOST_RE, (m: string) => (JS_OBJ.test(m) ? m : siteCode(m)))
+    .replace(HOST_RE, (m: string, tld: string) => (TLDS.has(tld.toLowerCase()) && !JS_OBJ.test(m) ? siteCode(m) : m))
     .replace(IP_RE, '[ip]');
 }
 
@@ -287,7 +298,7 @@ export function initLogging() {
       // Log cũ (trước bản giữ riêng tư): bỏ dòng hoạt động, xoá link / tên miền
       const saved = (JSON.parse(raw) as LogEntry[])
         .filter((e) => KEEP_LEVELS.has(e.level))
-        .map((e) => ({ ...e, msg: redact(e.msg), detail: e.detail ? redact(e.detail) : e.detail }));
+        .map((e) => ({ ...e, msg: scrubOld(redact(e.msg)), detail: e.detail ? redact(e.detail) : e.detail }));
       const maxId = saved.reduce((m, e) => Math.max(m, e.id), 0);
       // Đánh lại id cho log mới của phiên này để không trùng
       const fresh = entries.map((e, i) => ({ ...e, id: maxId + 1 + i }));
