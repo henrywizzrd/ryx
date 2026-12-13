@@ -34,6 +34,44 @@ final class RyxBlocker {
     }
   }
 
+  /// Same as `compile`, but the big rule lists are read from files and joined on a background queue, so a Shield
+  /// change never pushes tens of MB of JSON through the JS thread. `extraJson` is a small JSON array appended last.
+  func compileFile(id: String, mainPath: String, allowPath: String?, extraJson: String, completion: @escaping (String?) -> Void) {
+    DispatchQueue.global(qos: .utility).async {
+      let started = Date()
+      var bodies: [String] = []
+      do {
+        for p in [mainPath, allowPath].compactMap({ $0 }) {
+          let text = try String(contentsOfFile: Self.fsPath(p), encoding: .utf8)
+          if let b = Self.arrayBody(text) { bodies.append(b) }
+        }
+      } catch {
+        DispatchQueue.main.async { completion("Không đọc được file bộ lọc: \(error.localizedDescription)") }
+        return
+      }
+      if let b = Self.arrayBody(extraJson) { bodies.append(b) }
+      let json = "[" + bodies.joined(separator: ",") + "]"
+      let readMs = Int(Date().timeIntervalSince(started) * 1000)
+      DispatchQueue.main.async {
+        self.onLog?("debug", "Đọc + ghép bộ lọc \(id) trong \(readMs) ms")
+        self.compile(id: id, json: json, completion: completion)
+      }
+    }
+  }
+
+  private static func fsPath(_ p: String) -> String {
+    if p.hasPrefix("file://"), let u = URL(string: p) { return u.path }
+    return p
+  }
+
+  /// "[a,b]" -> "a,b" (nil when empty or not an array)
+  private static func arrayBody(_ s: String) -> String? {
+    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard t.hasPrefix("["), t.hasSuffix("]") else { return nil }
+    let inner = String(t.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+    return inner.isEmpty ? nil : inner
+  }
+
   /// Bật đúng các danh sách có id trong `ids` (đã biên dịch trước đó); gắn lại vào mọi WebView.
   func setActive(ids: [String], completion: @escaping (Int) -> Void) {
     guard let store else { return completion(0) }
@@ -58,6 +96,7 @@ final class RyxBlocker {
   /// Gắn danh sách đang bật vào mọi WKWebView đang có trên màn hình (gọi lại khi có thẻ mới).
   @discardableResult
   func attachAll() -> Int {
+    let started = CACurrentMediaTime()
     var count = 0
     for webView in Self.allWebViews() {
       let gen = attached.object(forKey: webView)?.intValue ?? -1
@@ -69,6 +108,8 @@ final class RyxBlocker {
       count += 1
     }
     for list in active where !everAttached.contains(where: { $0 === list }) { everAttached.append(list) }
+    let ms = Int((CACurrentMediaTime() - started) * 1000)
+    if ms >= 30 { onLog?("perf", "Gắn bộ lọc vào \(count) WebView mất \(ms) ms (\(active.count) danh sách)") }
     return count
   }
 

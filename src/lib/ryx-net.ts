@@ -57,6 +57,8 @@ const UNSUPPORTED: RyxNetStatus = {
 export const hasRyxNet = !!Native;
 
 function forward(e: { level: string; message: string }) {
+  // Timings / hang reports from native (bộ lọc, viền trang, MetricKit)
+  if (e.level === 'perf') return log.perf('native', e.message);
   const level = e.level === 'error' ? 'error' : e.level === 'warn' ? 'warn' : 'info';
   log[level]('dns', e.message);
 }

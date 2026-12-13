@@ -1,4 +1,5 @@
 import ExpoModulesCore
+import UIKit
 
 /// Cầu nối JS ↔ proxy DNS nội bộ của Ryx.
 public class RyxNetModule: Module {
@@ -20,6 +21,10 @@ public class RyxNetModule: Module {
       RyxBackground.shared.onEvent = { [weak self] payload in
         self?.sendEvent("onBackground", payload)
       }
+      RyxHangs.shared.onLog = { [weak self] level, message in
+        self?.sendEvent("onLog", ["level": level, "message": message])
+      }
+      RyxHangs.shared.start()
       // Bật càng sớm càng tốt: WebKit chỉ áp proxy cho các kết nối mở SAU khi cấu hình.
       RyxProxy.shared.startIfEnabled()
     }
@@ -29,6 +34,7 @@ public class RyxNetModule: Module {
       RyxBlocker.shared.onLog = nil
       RyxDownloader.shared.onEvent = nil
       RyxBackground.shared.onEvent = nil
+      RyxHangs.shared.onLog = nil
     }
 
     /// iOS 17+ mới có ProxyConfiguration cho WKWebView.
@@ -107,6 +113,13 @@ public class RyxNetModule: Module {
       RyxBlocker.shared.compile(id: id, json: json) { error in promise.resolve(error) }
     }.runOnQueue(.main)
 
+    /// Like compileRules, but reads the big lists from files (joined off the main and JS threads).
+    AsyncFunction("compileRulesFile") { (id: String, mainPath: String, allowPath: String?, extraJson: String, promise: Promise) in
+      RyxBlocker.shared.compileFile(id: id, mainPath: mainPath, allowPath: allowPath, extraJson: extraJson) { error in
+        promise.resolve(error)
+      }
+    }.runOnQueue(.main)
+
     /// Bật đúng các danh sách này cho mọi WebView. Trả số danh sách tìm thấy.
     AsyncFunction("setActiveRules") { (ids: [String], promise: Promise) in
       RyxBlocker.shared.setActive(ids: ids) { n in promise.resolve(n) }
@@ -114,7 +127,11 @@ public class RyxNetModule: Module {
 
     /// Gắn bộ lọc vào các WebView mới tạo. Trả số WebView vừa gắn.
     AsyncFunction("applyEdgeEffects") { (bg: String?, top: Double?, bottom: Double?) -> Int in
-      RyxEdge.applyAll(bg: RyxPageBg.color(bg), top: top.map { CGFloat($0) }, bottom: bottom.map { CGFloat($0) })
+      let started = CACurrentMediaTime()
+      let n = RyxEdge.applyAll(bg: RyxPageBg.color(bg), top: top.map { CGFloat($0) }, bottom: bottom.map { CGFloat($0) })
+      let ms = Int((CACurrentMediaTime() - started) * 1000)
+      if ms >= 30 { RyxBlocker.shared.onLog?("perf", "Chỉnh viền trang cho \(n) WebView mất \(ms) ms") }
+      return n
     }.runOnQueue(.main)
 
     AsyncFunction("attachRules") { () -> Int in

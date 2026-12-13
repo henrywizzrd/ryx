@@ -16,6 +16,8 @@ import { convertFilters, domainBlockRules, siteAllowRules, type WkRule } from '.
 
 interface NativeBlocker {
   compileRules(id: string, json: string): Promise<string | null>;
+  /** Build 78+: big lists read from files natively (never through the JS thread) */
+  compileRulesFile?(id: string, mainPath: string, allowPath: string | null, extraJson: string): Promise<string | null>;
   setActiveRules(ids: string[]): Promise<number>;
   attachRules(): Promise<number>;
   removeRules(ids: string[]): Promise<void>;
@@ -63,6 +65,9 @@ const SOURCES: { name: string; url: string; required?: boolean }[] = [
 
 const STATE_KEY = 'ryx:content-blocker:v1';
 const CACHE_FILE = 'ryx-filters-v1.json';
+/** Same lists as two plain JSON arrays, so native can read them without JS parsing ~100k rules */
+const MAIN_FILE = 'ryx-filters-v2-main.json';
+const ALLOW_FILE = 'ryx-filters-v2-allow.json';
 const REFRESH_EVERY_MS = 3 * 24 * 3600 * 1000;
 /** Bộ lọc gốc lỗi biên dịch thì chia nhỏ tới cỡ này; nhỏ hơn mà vẫn lỗi thì bỏ phần đó. */
 const MIN_CHUNK = 200;
@@ -162,6 +167,31 @@ async function readCache(): Promise<Cached | null> {
   }
 }
 
+/** Write the lists as two plain arrays for the native file compile (done once per filter download) */
+async function writeSplitFiles(c: Cached): Promise<void> {
+  try {
+    await new File(Paths.document, MAIN_FILE).write(JSON.stringify(c.main));
+    await new File(Paths.document, ALLOW_FILE).write(JSON.stringify(c.allow));
+  } catch (e) {
+    log.warn('shield', 'Không ghi được file bộ lọc cho bản biên dịch nhanh', e);
+  }
+}
+
+/**
+ * Compile EasyList/ABPVN (+ the per-site allow rules, appended last so they override) natively from the files:
+ * the JS thread only sends the small allow list, so Shield stays responsive. Returns the id, or null to fall back.
+ */
+async function compileListFromFile(id: string, allow: WkRule[]): Promise<string | null> {
+  if (typeof Native?.compileRulesFile !== 'function') return null;
+  const main = new File(Paths.document, MAIN_FILE);
+  const allowFile = new File(Paths.document, ALLOW_FILE);
+  if (!main.exists) return null;
+  const err = await N.compileRulesFile!(id, main.uri, allowFile.exists ? allowFile.uri : null, JSON.stringify(allow));
+  if (!err) return id;
+  log.warn('shield', 'Biên dịch nhanh bộ lọc lỗi, chuyển sang cách cũ', err);
+  return null;
+}
+
 function hash(s: string): string {
   let h = 5381;
   for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
@@ -230,10 +260,16 @@ async function applyNow(cfg: BlockerConfig, force = false): Promise<void> {
     if (own.length) ids.push(...(await compileSplit(`ryx-own-${tag}`, own, allow, dropped)));
 
     if (cfg.ads) {
-      const cached = await readCache();
-      if (cached?.main.length) {
-        ids.push(...(await compileSplit(`ryx-list-${tag}`, cached.main, [...cached.allow, ...allow], dropped)));
-      } else log.info('shield', 'Chưa có bộ lọc EasyList/ABPVN trên máy, chỉ bật bộ lọc riêng của Ryx');
+      const viaFile = await compileListFromFile(`ryx-list-${tag}`, allow);
+      if (viaFile) ids.push(viaFile);
+      else {
+        // Old build, missing files or a compile error: the slow path (parses the lists on the JS thread)
+        const cached = await readCache();
+        if (cached?.main.length) {
+          await writeSplitFiles(cached);
+          ids.push(...(await compileSplit(`ryx-list-${tag}`, cached.main, [...cached.allow, ...allow], dropped)));
+        } else log.info('shield', 'Chưa có bộ lọc EasyList/ABPVN trên máy, chỉ bật bộ lọc riêng của Ryx');
+      }
     } else log.info('shield', '"Quảng cáo thường" đang tắt nên không bật EasyList/ABPVN');
 
     const n = await N.setActiveRules(ids);
@@ -274,6 +310,7 @@ async function download(): Promise<boolean> {
   const allow = rules.filter((r) => r.action.type === 'ignore-previous-rules');
   const f = new File(Paths.document, CACHE_FILE);
   await f.write(JSON.stringify({ main, allow } satisfies Cached));
+  await writeSplitFiles({ main, allow });
   state = { ...state, updatedAt: Date.now(), version: state.version + 1, ruleCount: rules.length };
   await saveState();
   log.info(
